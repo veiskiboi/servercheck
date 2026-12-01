@@ -467,7 +467,11 @@ PlasmoidItem {
                 if (code === 200) {
                     complete("Online", 200)
                 } else if (code !== 0) {
-                    complete(getStatusCategory(code), code)
+                    if (useNetcat) {
+                        tryNetcat()
+                    } else {
+                        complete(getStatusCategory(code), code)
+                    }
                 } else if (useNetcat) {
                     tryNetcat()
                 } else {
@@ -623,6 +627,7 @@ PlasmoidItem {
         target: Plasmoid.configuration
 
         function onSavedServersChanged() {
+            sharedSettings.sync()
             const cfgJson = root.normalizeServersJson(
                 Plasmoid.configuration.savedServers
             )
