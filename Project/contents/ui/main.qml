@@ -5,680 +5,572 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtCore
 import org.kde.plasma.plasmoid
-import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kirigami as Kirigami
+import "serverUtils.js" as Utils
+import "."
 
 PlasmoidItem {
     id: root
 
-    property string currentServersJson: "[]"
-    property string currentCheckMethodsJson: "[\"http\"]"
-    property bool isOffline: false
-    property int refreshIntervalSeconds: 10
-    property double nextRefreshAt: 0
-    property var pendingNetcatCallbacks: ({})
+    DatamodelServer {
+        id: serverModel
+    }
 
     Settings {
         id: sharedSettings
         category: "io.github.veiskiboi.servercheck.minimal"
 
-        property string servers: ""
-        property int refreshInterval: 10
+        property string servers: "[]"
         property string checkMethods: "[\"http\"]"
     }
 
     Settings {
         id: statusSettings
         category: "io.github.veiskiboi.servercheck.status"
-
-        property string results: "{}"
     }
 
-    ListModel {
-        id: serverModel
-    }
+    property bool settingsReady: false
+    property string lastLoadedServers: ""
+
+    property int activeRefreshInterval: Utils.DEFAULT_REFRESH_INTERVAL
+
+    // Sequential check queue
+    property var checkQueue: []
+    property bool checking: false
+    property bool refreshPending: false
+
+    // Netcat callback storage
+    property var pendingNetcatCallbacks: ({})
 
     Plasma5Support.DataSource {
         id: executableSource
+
         engine: "executable"
         connectedSources: []
 
         onNewData: function(sourceName, data) {
-            const exitCode = Number(data["exit code"] !== undefined ? data["exit code"] : -1)
-            disconnectSource(sourceName)
-
+            const exitCode = Number(data["exit code"])
             const callbacks = root.pendingNetcatCallbacks[sourceName] || []
+
             delete root.pendingNetcatCallbacks[sourceName]
 
-            for (const cb of callbacks) {
-                cb(exitCode === 0)
-            }
+            disconnectSource(sourceName)
+
+            const success = exitCode === 0
+
+            console.log(
+                "Netcat finished:",
+                sourceName,
+                "Exit code:",
+                exitCode,
+                "Success:",
+                success
+            )
+
+            for (const callback of callbacks)
+                callback(success)
         }
     }
 
-    Timer {
-        interval: 1000
-        repeat: true
-        running: true
+    function syncRefreshInterval() {
+        sharedSettings.sync()
 
-        onTriggered: root.pollSharedSettings()
+        const interval = Utils.normalizeRefreshInterval(
+            sharedSettings.value(
+                "refreshInterval",
+                Utils.DEFAULT_REFRESH_INTERVAL
+            )
+        )
+
+        if (root.activeRefreshInterval === interval)
+            return false
+
+        root.activeRefreshInterval = interval
+
+        console.log("Refresh interval updated:", interval, "seconds")
+
+        if (root.settingsReady)
+            refreshTimer.restart()
+
+        return true
     }
 
-    function normalizeServersJson(raw) {
+    function loadServers(forceReload) {
+        sharedSettings.sync()
+
+        const rawServers = Utils.normalizeServersJson(
+            sharedSettings.value("servers", "[]")
+        )
+
+        if (!forceReload && rawServers === root.lastLoadedServers)
+            return false
+
+        let servers
+
         try {
-            const parsed = JSON.parse(raw || "[]")
-            if (!Array.isArray(parsed))
-                return "[]"
-
-            const list = []
-            for (const item of parsed) {
-                const address = String(item.address || "").trim()
-                if (!address)
-                    continue
-                list.push({
-                    address: address,
-                    port: Number(item.port || 0)
-                })
-            }
-
-            return JSON.stringify(list)
-        } catch (e) {
-            console.error("Failed to parse servers JSON:", e)
-            return "[]"
-        }
-    }
-
-    function normalizeMethodsList(raw) {
-        const valid = ["http", "netcat"]
-        let parsed = raw
-
-        if (typeof raw === "string") {
-            const trimmed = raw.trim()
-            if (!trimmed)
-                return ["http"]
-            try {
-                parsed = JSON.parse(trimmed)
-            } catch (e) {
-                parsed = ["http"]
-            }
+            servers = JSON.parse(rawServers)
+        } catch (error) {
+            console.error("Could not load servers:", error)
+            return false
         }
 
-        if (!Array.isArray(parsed))
-            return ["http"]
+        root.lastLoadedServers = rawServers
 
-        const ordered = []
-        for (const m of valid) {
-            if (parsed.indexOf(m) !== -1 && ordered.indexOf(m) === -1)
-                ordered.push(m)
-        }
-        return ordered
-    }
+        serverModel.clear()
 
-    function parseResultsMap(raw) {
-        try {
-            const parsed = JSON.parse(raw || "{}")
-            return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-                ? parsed : {}
-        } catch (e) {
-            console.error("Failed to parse status results:", e)
-            return {}
-        }
-    }
-
-    function serverKey(address, port) {
-        return String(address || "").trim() + ":" + Number(port || 0)
-    }
-
-    function extractHostname(address) {
-        let host = String(address || "").trim()
-        host = host.replace(/^https?:\/\//i, "")
-        host = host.split("/")[0].split("?")[0].split("#")[0]
-        if (host.startsWith("[")) {
-            const endBracket = host.indexOf("]")
-            return endBracket !== -1 ? host.slice(1, endBracket) : host
-        }
-        return host.split(":")[0]
-    }
-
-    function resolvePort(address, port) {
-        const explicit = Number(port || 0)
-        if (explicit > 0)
-            return explicit
-        if (/^https:\/\//i.test(String(address || "").trim()))
-            return 443
-        return 80
-    }
-
-    function buildNetcatCommand(address, port) {
-        const host = extractHostname(address)
-        const targetPort = resolvePort(address, port)
-        if (!host || targetPort <= 0)
-            return ""
-        const safeHost = host.replace(/[^a-zA-Z0-9._:-]/g, "")
-        return "nc -zv -w 2 " + safeHost + " " + targetPort
-    }
-
-    function buildRequestUrl(address, port) {
-        let input = String(address || "").trim()
-
-        if (!input)
-            return ""
-
-        if (!/^https?:\/\//i.test(input))
-            input = "http://" + input
-
-        const match = input.match(/^(https?):\/\/([^/?#]+)(.*)$/i)
-
-        if (!match)
-            return ""
-
-        const scheme = match[1].toLowerCase()
-        let authority = match[2]
-        const path = match[3] || "/"
-
-        const hasExplicitPort = authority.startsWith("[")
-            ? /\]:\d+$/.test(authority)
-            : /:\d+$/.test(authority)
-
-        const numericPort = Number(port || 0)
-
-        if (numericPort > 0 && !hasExplicitPort)
-            authority += ":" + numericPort
-
-        return scheme + "://" + authority + path
-    }
-
-    function getStatusCategory(statusCode) {
-        const code = Number(statusCode || 0)
-
-        if (code >= 200 && code < 300)
-            return "Online"
-
-        if (code >= 300 && code < 400)
-            return "Redirect"
-
-        if (code >= 400 && code < 500)
-            return "Client error"
-
-        if (code >= 500 && code < 600)
-            return "Server error"
-
-        return "Offline"
-    }
-
-    function getStatusColor(status) {
-        if (status === "Online" || status === "Redirect")
-            return Kirigami.Theme.positiveTextColor
-
-        if (status === "Offline" || status === "Server error")
-            return Kirigami.Theme.negativeTextColor
-
-        return Kirigami.Theme.textColor
-    }
-
-    function updateOfflineStatus() {
-        let offline = false
-
-        for (let i = 0; i < serverModel.count; i++) {
-            const status = serverModel.get(i).status
-
-            if (status === "Offline" || status === "Server error") {
-                offline = true
-                break
-            }
+        for (const server of servers) {
+            serverModel.addServer(
+                String(server.address || ""),
+                Number(server.port || 0)
+            )
         }
 
-        root.isOffline = offline
+        root.applySharedStatuses()
+
+        console.log("Server configuration loaded. Count:", serverModel.count)
+
+        return true
     }
 
-    function publishServerStatuses() {
+    function syncConfiguredServers() {
+        return root.loadServers(false)
+    }
+
+    function getCheckMethods() {
+        sharedSettings.sync()
+
+        return Utils.normalizeMethodsList(
+            sharedSettings.value("checkMethods", "[\"http\"]")
+        )
+    }
+
+    function applySharedStatuses() {
         statusSettings.sync()
-        const existing = parseResultsMap(statusSettings.value("results", "{}"))
-        const results = {}
+
+        const results = Utils.parseResultsMap(
+            statusSettings.value("results", "{}")
+        )
 
         for (let i = 0; i < serverModel.count; i++) {
             const server = serverModel.get(i)
-            const key = serverKey(server.address, server.port)
-            const prev = existing[key] || {}
 
-            const localReq = Number(server.lastRequest || 0)
-            const localUpd = Number(server.lastStatusUpdate || 0)
-            const prevReq = Number(prev.lastRequest || 0)
-            const prevUpd = Number(prev.lastStatusUpdate || 0)
+            const key = Utils.serverKey(
+                server.address,
+                server.port
+            )
 
-            if (localUpd >= prevUpd && localReq >= prevReq) {
-                results[key] = {
-                    status: server.status,
-                    statusCode: Number(server.statusCode || 0),
-                    lastRequest: localReq,
-                    lastStatusUpdate: localUpd
-                }
-            } else {
-                results[key] = {
-                    status: String(prev.status || server.status || "Unknown"),
-                    statusCode: Number(prev.statusCode !== undefined ? prev.statusCode : (server.statusCode || 0)),
-                    lastRequest: Math.max(localReq, prevReq),
-                    lastStatusUpdate: Math.max(localUpd, prevUpd)
-                }
-            }
-        }
+            const result = results[key]
 
-        const json = JSON.stringify(results)
-
-        statusSettings.setValue("results", json)
-        statusSettings.results = json
-        statusSettings.sync()
-    }
-
-    function syncStatusesFromShared() {
-        statusSettings.sync()
-        const savedResults = parseResultsMap(statusSettings.value("results", "{}"))
-        let changed = false
-
-        for (let i = 0; i < serverModel.count; i++) {
-            const server = serverModel.get(i)
-            const entry = savedResults[serverKey(server.address, server.port)]
-            if (!entry)
+            if (!result)
                 continue
 
-            const remoteReq = Number(entry.lastRequest || 0)
-            const remoteUpd = Number(entry.lastStatusUpdate || 0)
-            const localReq = Number(server.lastRequest || 0)
-            const localUpd = Number(server.lastStatusUpdate || 0)
+            serverModel.setProperty(
+                i,
+                "status",
+                String(result.status || "Unknown")
+            )
 
-            if (remoteUpd > localUpd || remoteReq > localReq) {
-                serverModel.setProperty(i, "status", String(entry.status || server.status || "Unknown"))
-                serverModel.setProperty(i, "statusCode", Number(entry.statusCode || 0))
-                serverModel.setProperty(i, "lastRequest", String(Math.max(localReq, remoteReq)))
-                serverModel.setProperty(i, "lastStatusUpdate", String(Math.max(localUpd, remoteUpd)))
-                changed = true
-            }
-        }
+            serverModel.setProperty(
+                i,
+                "statusCode",
+                Number(result.statusCode || 0)
+            )
 
-        if (changed) {
-            updateOfflineStatus()
+            serverModel.setProperty(
+                i,
+                "lastRequest",
+                Number(result.lastRequest || 0)
+            )
+
+            serverModel.setProperty(
+                i,
+                "lastStatusUpdate",
+                Number(result.lastStatusUpdate || 0)
+            )
         }
     }
 
-    function updateServerResult(address, port, result, persist) {
-        const targetPort = Number(port || 0)
+    function updateModelStatus(address, port, result) {
+        const targetKey = Utils.serverKey(address, port)
 
         for (let i = 0; i < serverModel.count; i++) {
             const server = serverModel.get(i)
 
-            if (server.address === address &&
-                Number(server.port) === targetPort) {
+            const key = Utils.serverKey(
+                server.address,
+                server.port
+            )
 
-                serverModel.setProperty(i, "status", String(result.status || "Unknown"))
-                serverModel.setProperty(i, "statusCode", Number(result.statusCode || 0))
-                serverModel.setProperty(i, "lastRequest", String(Number(result.lastRequest || 0)))
-                serverModel.setProperty(i, "lastStatusUpdate", String(Number(result.lastStatusUpdate || 0)))
+            if (key !== targetKey)
+                continue
 
-                break
-            }
+            serverModel.setProperty(i, "status", result.status)
+            serverModel.setProperty(i, "statusCode", result.statusCode)
+            serverModel.setProperty(i, "lastRequest", result.lastRequest)
+            serverModel.setProperty(
+                i,
+                "lastStatusUpdate",
+                result.lastStatusUpdate
+            )
+
+            return
+        }
+    }
+
+    function saveServerResult(
+        address,
+        port,
+        status,
+        statusCode,
+        started
+    ) {
+        statusSettings.sync()
+
+        const results = Utils.parseResultsMap(
+            statusSettings.value("results", "{}")
+        )
+
+        const result = {
+            status: status,
+            statusCode: statusCode,
+            lastRequest: started,
+            lastStatusUpdate: Date.now()
         }
 
-        updateOfflineStatus()
+        results[Utils.serverKey(address, port)] = result
 
-        if (persist) {
-            publishServerStatuses()
-        }
+        statusSettings.setValue("results", JSON.stringify(results))
+        statusSettings.sync()
+
+        root.updateModelStatus(address, port, result)
     }
 
     function runNetcatCheck(address, port, callback) {
-        const cmd = buildNetcatCommand(address, port)
+        const cmd = Utils.buildNetcatCommand(address, port)
+
         if (!cmd) {
-            callback(false)
+            console.error("Could not build Netcat command:", address, port)
+
+            if (callback)
+                callback(false)
+
             return
         }
 
-        if (!root.pendingNetcatCallbacks[cmd]) {
+        if (!root.pendingNetcatCallbacks[cmd])
             root.pendingNetcatCallbacks[cmd] = []
-        }
+
         root.pendingNetcatCallbacks[cmd].push(callback)
 
         if (executableSource.connectedSources.indexOf(cmd) === -1) {
+            console.log("Starting Netcat:", cmd)
             executableSource.connectSource(cmd)
         }
     }
 
     function checkServerNetcatOnly(address, port, onFinished) {
-        const targetPort = Number(port || 0)
+        const started = Date.now()
 
-        let previous = {}
+        root.runNetcatCheck(address, port, function(ok) {
+            root.saveServerResult(
+                address,
+                port,
+                ok ? "Online" : "Offline",
+                0,
+                started
+            )
 
-        for (let i = 0; i < serverModel.count; i++) {
-            const server = serverModel.get(i)
-
-            if (server.address === address &&
-                Number(server.port) === targetPort) {
-
-                previous = {
-                    status: server.status,
-                    statusCode: server.statusCode,
-                    lastRequest: Number(server.lastRequest || 0),
-                    lastStatusUpdate: Number(server.lastStatusUpdate || 0)
-                }
-
-                break
-            }
-        }
-
-        const result = {
-            status: previous.status || "Unknown",
-            statusCode: 0,
-            lastRequest: Date.now(),
-            lastStatusUpdate: Number(previous.lastStatusUpdate || 0)
-        }
-
-        updateServerResult(address, targetPort, result, false)
-
-        runNetcatCheck(address, targetPort, function(ok) {
-            result.statusCode = 0
-            result.status = ok ? "Online" : "Offline"
-            result.lastStatusUpdate = Date.now()
-            updateServerResult(address, targetPort, result, true)
+            console.log(
+                "Netcat checked:",
+                address,
+                port,
+                ok ? "Online" : "Offline"
+            )
 
             if (onFinished)
                 onFinished()
         })
     }
 
-    function checkServer(address, port, onFinished) {
-        const targetPort = Number(port || 0)
-        const methods = normalizeMethodsList(root.currentCheckMethodsJson)
-        const useHttp = methods.indexOf("http") !== -1
-        const useNetcat = methods.indexOf("netcat") !== -1
+    function checkServer(address, port, onFinished, tcpReachable) {
+        const url = Utils.buildRequestUrl(address, port)
+        const started = Date.now()
 
-        let previous = {}
+        if (!url) {
+            const status = tcpReachable ? "Online" : "Offline"
 
-        for (let i = 0; i < serverModel.count; i++) {
-            const server = serverModel.get(i)
+            root.saveServerResult(
+                address,
+                port,
+                status,
+                0,
+                started
+            )
 
-            if (server.address === address &&
-                Number(server.port) === targetPort) {
+            if (onFinished)
+                onFinished()
 
-                previous = {
-                    status: server.status,
-                    statusCode: server.statusCode,
-                    lastRequest: Number(server.lastRequest || 0),
-                    lastStatusUpdate: Number(server.lastStatusUpdate || 0)
-                }
+            return
+        }
 
-                break
+        const xhr = new XMLHttpRequest()
+        let finished = false
+
+        function finishRequest() {
+            if (finished)
+                return
+
+            finished = true
+
+            const statusCode = Number(xhr.status || 0)
+
+            let status
+
+            if (statusCode > 0) {
+                status = Utils.getStatusCategory(statusCode)
+            } else {
+                status = tcpReachable ? "Online" : "Offline"
             }
-        }
 
-        const result = {
-            status: previous.status || "Unknown",
-            statusCode: 0,
-            lastRequest: Date.now(),
-            lastStatusUpdate: Number(previous.lastStatusUpdate || 0)
-        }
+            root.saveServerResult(
+                address,
+                port,
+                status,
+                statusCode,
+                started
+            )
 
-        updateServerResult(address, targetPort, result, false)
-
-        function complete(statusText, code) {
-            result.statusCode = Number(code || 0)
-            result.status = statusText
-            result.lastStatusUpdate = Date.now()
-            updateServerResult(address, targetPort, result, true)
+            console.log(
+                "HTTP checked:",
+                address,
+                port,
+                status,
+                statusCode
+            )
 
             if (onFinished)
                 onFinished()
         }
 
-        function tryNetcat() {
-            if (!useNetcat) {
-                complete("Offline", 0)
-                return
-            }
-
-            runNetcatCheck(address, targetPort, function(ok) {
-                complete(ok ? "Online" : "Offline", 0)
-            })
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE)
+                finishRequest()
         }
 
-        if (useHttp) {
-            const url = buildRequestUrl(address, targetPort)
+        xhr.onerror = finishRequest
+        xhr.ontimeout = finishRequest
+        xhr.onabort = finishRequest
 
-            if (!url) {
-                if (useNetcat) {
-                    tryNetcat()
-                } else {
-                    complete("Offline", 0)
-                }
-                return
-            }
-
-            const request = new XMLHttpRequest()
-            let finished = false
-
-            request.timeout = 5000
-
-            function finishHttp() {
-                if (finished)
-                    return
-
-                finished = true
-
-                const code = Number(request.status || 0)
-
-                if (code === 200) {
-                    complete("Online", 200)
-                } else if (code !== 0) {
-                    if (useNetcat) {
-                        tryNetcat()
-                    } else {
-                        complete(getStatusCategory(code), code)
-                    }
-                } else if (useNetcat) {
-                    tryNetcat()
-                } else {
-                    complete("Offline", 0)
-                }
-            }
-
-            request.onreadystatechange = function() {
-                if (request.readyState === XMLHttpRequest.DONE)
-                    finishHttp()
-            }
-
-            request.onerror = finishHttp
-            request.ontimeout = finishHttp
-            request.onabort = finishHttp
-
-            try {
-                request.open("GET", url, true)
-                request.send()
-            } catch (error) {
-                console.error("Request failed:", error)
-                finishHttp()
-            }
-        } else {
-            tryNetcat()
+        try {
+            xhr.open("GET", url, true)
+            xhr.timeout = 5000
+            xhr.send()
+        } catch (error) {
+            console.error("HTTP check failed:", address, error)
+            finishRequest()
         }
     }
 
-    function checkServers() {
-        for (let i = 0; i < serverModel.count; i++) {
-            const item = serverModel.get(i)
-            checkServer(item.address, item.port)
-        }
-    }
+    function checkServerWithMethods(address, port, onFinished) {
+        const methods = root.getCheckMethods()
 
-    function applyServersJson(rawJson, updateConfig) {
-        const normalized = normalizeServersJson(rawJson)
+        const useHttp = methods.indexOf("http") !== -1
+        const useNetcat = methods.indexOf("netcat") !== -1
 
-        if (normalized === root.currentServersJson &&
-            normalized === modelToJson()) {
-            return
-        }
-
-        root.currentServersJson = normalized
-
-        statusSettings.sync()
-
-        const savedResults = parseResultsMap(
-            statusSettings.value("results", "{}")
-        )
-
-        serverModel.clear()
-
-        const list = JSON.parse(normalized)
-
-        for (const item of list) {
-            const address = String(item.address || "")
-            const port = Number(item.port || 0)
-            const result = savedResults[serverKey(address, port)] || {}
-
-            serverModel.append({
-                address: address,
-                port: port,
-                status: String(result.status || "Unknown"),
-                statusCode: Number(result.statusCode || 0),
-                lastRequest: String(Number(result.lastRequest || 0)),
-                lastStatusUpdate: String(Number(result.lastStatusUpdate || 0))
-            })
-        }
-
-        updateOfflineStatus()
-
-        if (updateConfig &&
-            Plasmoid.configuration.savedServers !== normalized) {
-            Plasmoid.configuration.savedServers = normalized
-        }
-    }
-
-    function modelToJson() {
-        const list = []
-
-        for (let i = 0; i < serverModel.count; i++) {
-            const item = serverModel.get(i)
-
-            list.push({
-                address: String(item.address || ""),
-                port: Number(item.port || 0)
-            })
-        }
-
-        return JSON.stringify(list)
-    }
-
-    function pollSharedSettings() {
-        sharedSettings.sync()
-
-        const interval = Math.max(
-            1,
-            Number(sharedSettings.value("refreshInterval", 10)) || 10
-        )
-
-        root.refreshIntervalSeconds = interval
-
-        const rawMethods = sharedSettings.value("checkMethods", "[\"http\"]")
-        const normalizedMethods = JSON.stringify(normalizeMethodsList(rawMethods))
-        let methodsChanged = false
-
-        if (normalizedMethods !== root.currentCheckMethodsJson) {
-            root.currentCheckMethodsJson = normalizedMethods
-            methodsChanged = true
-        }
-
-        const sharedRaw = sharedSettings.value("servers", "")
-        const cfgRaw = Plasmoid.configuration.savedServers
-
-        const raw = sharedRaw !== undefined && String(sharedRaw) !== ""
-            ? String(sharedRaw)
-            : String(cfgRaw || "")
-
-        const normalized = normalizeServersJson(raw)
-        let serversChanged = false
-
-        if (normalized !== root.currentServersJson) {
-            applyServersJson(normalized, false)
-            serversChanged = true
-        } else {
-            syncStatusesFromShared()
-        }
-
-        if (methodsChanged || serversChanged || Date.now() >= root.nextRefreshAt) {
-            root.nextRefreshAt = Date.now() + interval * 1000
-            checkServers()
-        }
-    }
-
-    function removeServerAt(index) {
-        if (index < 0 || index >= serverModel.count)
-            return
-
-        serverModel.remove(index)
-
-        const json = modelToJson()
-
-        sharedSettings.setValue("servers", json)
-        sharedSettings.servers = json
-        sharedSettings.sync()
-
-        root.applyServersJson(json, true)
-        publishServerStatuses()
-    }
-
-    Connections {
-        target: Plasmoid.configuration
-
-        function onSavedServersChanged() {
-            sharedSettings.sync()
-            const cfgJson = root.normalizeServersJson(
-                Plasmoid.configuration.savedServers
+        // Neither method enabled: do absolutely nothing.
+        if (!useHttp && !useNetcat) {
+            console.log(
+                "No check methods enabled. Skipping:",
+                address,
+                port
             )
 
-            root.applyServersJson(cfgJson, false)
+            if (onFinished)
+                onFinished()
 
-            sharedSettings.setValue("servers", cfgJson)
-            sharedSettings.servers = cfgJson
-            sharedSettings.sync()
+            return
         }
+
+        if (useHttp && useNetcat) {
+            root.runNetcatCheck(address, port, function(tcpReachable) {
+                root.checkServer(
+                    address,
+                    port,
+                    onFinished,
+                    tcpReachable
+                )
+            })
+
+            return
+        }
+
+        if (useNetcat) {
+            root.checkServerNetcatOnly(address, port, onFinished)
+            return
+        }
+
+        root.checkServer(address, port, onFinished, false)
+    }
+
+    //Fetching server information in sync
+
+    function checkAllServers() {
+        root.syncRefreshInterval()
+        root.syncConfiguredServers()
+
+        root.startCheckQueue()
+    }
+
+    function startCheckQueue() {
+        if (root.checking) {
+            root.refreshPending = true
+            return
+        }
+
+        root.checkQueue = []
+
+        for (let i = 0; i < serverModel.count; i++) {
+            const server = serverModel.get(i)
+
+            root.checkQueue.push({
+                address: server.address,
+                port: server.port
+            })
+        }
+
+        root.refreshPending = false
+        root.checking = true
+
+        console.log(
+            "Starting server checks. Queue size:",
+            root.checkQueue.length
+        )
+
+        root.processNextCheck()
+    }
+
+    function processNextCheck() {
+        if (!root.checking)
+            return
+
+        if (root.checkQueue.length === 0) {
+            root.checking = false
+
+            console.log("Server check queue completed.")
+
+            if (root.refreshPending) {
+                root.refreshPending = false
+
+                Qt.callLater(function() {
+                    root.startCheckQueue()
+                })
+            }
+
+            return
+        }
+
+        const server = root.checkQueue.shift()
+
+        root.checkServerWithMethods(
+            server.address,
+            server.port,
+            function() {
+                Qt.callLater(function() {
+                    root.processNextCheck()
+                })
+            }
+        )
+    }
+
+    function getStatusColor(status) {
+        if (status === "Online" || status === "Redirect")
+            return Kirigami.Theme.positiveTextColor
+
+        if (status === "Offline" ||
+            status === "Server error" ||
+            status === "Client error")
+            return Kirigami.Theme.negativeTextColor
+
+        return Kirigami.Theme.textColor
+    }
+
+    function formatTimestamp(timestamp) {
+        const value = Number(timestamp || 0)
+
+        if (value <= 0)
+            return qsTr("Never")
+
+        return new Date(value).toLocaleString(
+            Qt.locale(),
+            "yyyy-MM-dd HH:mm:ss"
+        )
+    }
+
+    Timer {
+        id: settingsSyncTimer
+
+        interval: 1000
+        repeat: true
+        running: root.settingsReady
+
+        onTriggered: {
+            root.syncRefreshInterval()
+
+            const changed = root.syncConfiguredServers()
+
+            if (changed) {
+                console.log(
+                    "Configuration changed. Checking updated server list."
+                )
+
+                root.startCheckQueue()
+            }
+        }
+    }
+
+    Timer {
+        id: refreshTimer
+
+        interval: root.activeRefreshInterval * 1000
+        repeat: true
+        running: root.settingsReady
+
+        onTriggered: root.checkAllServers()
     }
 
     Component.onCompleted: {
         sharedSettings.sync()
         statusSettings.sync()
-        root.nextRefreshAt = 0
-        root.pollSharedSettings()
+
+        root.syncRefreshInterval()
+        root.loadServers(true)
+
+        root.settingsReady = true
+
+        root.startCheckQueue()
     }
 
     compactRepresentation: Item {
-        Layout.minimumWidth: Kirigami.Units.iconSizes.small
-        Layout.minimumHeight: Kirigami.Units.iconSizes.small
-        Layout.preferredWidth: Kirigami.Units.iconSizes.medium
-        Layout.preferredHeight: Kirigami.Units.iconSizes.medium
-
         Kirigami.Icon {
             anchors.fill: parent
             source: "network-server"
         }
 
-        Kirigami.Icon {
-            visible: root.isOffline
-            anchors.centerIn: parent
-            width: Kirigami.Units.iconSizes.small
-            height: Kirigami.Units.iconSizes.small
-            source: "dialog-error"
-        }
-
         MouseArea {
             anchors.fill: parent
-            onClicked: root.expanded = !root.expanded
+
+            onClicked: {
+                root.expanded = !root.expanded
+            }
         }
     }
 
     fullRepresentation: Item {
-        Layout.minimumWidth: 340
-        Layout.minimumHeight: 240
-
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: Kirigami.Units.smallSpacing
+
             spacing: Kirigami.Units.smallSpacing
 
             RowLayout {
@@ -686,21 +578,18 @@ PlasmoidItem {
 
                 Label {
                     text: qsTr("Servers")
-                    font.bold: true
                     Layout.fillWidth: true
                 }
 
                 Button {
-                    text: qsTr("Refresh")
+                    text: root.checking
+                        ? qsTr("Checking...")
+                        : qsTr("Refresh")
+
                     icon.name: "view-refresh"
+                    enabled: !root.checking
 
-                    onClicked: {
-                        root.pollSharedSettings()
-                        root.nextRefreshAt = Date.now() +
-                            root.refreshIntervalSeconds * 1000
-
-                        root.checkServers()
-                    }
+                    onClicked: root.checkAllServers()
                 }
 
                 Button {
@@ -727,11 +616,8 @@ PlasmoidItem {
                     required property int port
                     required property string status
                     required property int statusCode
-                    required property string lastRequest
-                    required property string lastStatusUpdate
-
-                    readonly property double lastRequestMs: Number(serverDelegate.lastRequest || 0)
-                    readonly property double lastStatusUpdateMs: Number(serverDelegate.lastStatusUpdate || 0)
+                    required property double lastRequest
+                    required property double lastStatusUpdate
 
                     width: ListView.view.width
                     spacing: 2
@@ -741,11 +627,12 @@ PlasmoidItem {
 
                         Label {
                             text: serverDelegate.port > 0
-                                ? serverDelegate.address + ":" + serverDelegate.port
+                                ? serverDelegate.address + ":" +
+                                  serverDelegate.port
                                 : serverDelegate.address
 
-                            font.bold: true
                             Layout.fillWidth: true
+                            elide: Text.ElideRight
                         }
 
                         Label {
@@ -754,62 +641,33 @@ PlasmoidItem {
                                     ? " (" + serverDelegate.statusCode + ")"
                                     : "")
 
-                            color: root.getStatusColor(serverDelegate.status)
-                        }
-
-                        Button {
-                            icon.name: "network-connect"
-                            display: AbstractButton.IconOnly
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Run Netcat check")
-
-                            onClicked: root.checkServerNetcatOnly(
-                                serverDelegate.address,
-                                serverDelegate.port
+                            color: root.getStatusColor(
+                                serverDelegate.status
                             )
-                        }
-
-                        Button {
-                            icon.name: "view-refresh"
-                            display: AbstractButton.IconOnly
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Refresh check")
-
-                            onClicked: root.checkServer(
-                                serverDelegate.address,
-                                serverDelegate.port
-                            )
-                        }
-
-                        Button {
-                            icon.name: "list-remove"
-                            display: AbstractButton.IconOnly
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Remove server")
-
-                            onClicked: root.removeServerAt(serverDelegate.index)
                         }
                     }
 
                     Label {
                         text: qsTr("Last request: ") +
-                            (serverDelegate.lastRequestMs > 0
-                                ? new Date(serverDelegate.lastRequestMs).toLocaleString(
-                                    Qt.locale(), "yyyy-MM-dd HH:mm:ss")
-                                : qsTr("Never"))
+                            root.formatTimestamp(
+                                serverDelegate.lastRequest
+                            )
 
-                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        font.pointSize:
+                            Kirigami.Theme.smallFont.pointSize
+
                         color: Kirigami.Theme.disabledTextColor
                     }
 
                     Label {
                         text: qsTr("Last status update: ") +
-                            (serverDelegate.lastStatusUpdateMs > 0
-                                ? new Date(serverDelegate.lastStatusUpdateMs).toLocaleString(
-                                    Qt.locale(), "yyyy-MM-dd HH:mm:ss")
-                                : qsTr("Never"))
+                            root.formatTimestamp(
+                                serverDelegate.lastStatusUpdate
+                            )
 
-                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        font.pointSize:
+                            Kirigami.Theme.smallFont.pointSize
+
                         color: Kirigami.Theme.disabledTextColor
                     }
                 }

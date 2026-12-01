@@ -11,7 +11,7 @@
         "Icon": "network-server",
         "Id": "io.github.veiskiboi.servercheck",
         "Name": "Server Check",
-        "Version": "1.0",
+        "Version": "1.01",
         "Website": "https://github.com/veiskiboi/servercheck",
         "BugReportUrl": "https://github.com/veiskiboi/servercheck/issues/"
     },

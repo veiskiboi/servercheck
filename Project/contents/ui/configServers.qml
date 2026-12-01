@@ -5,6 +5,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtCore
 import org.kde.kirigami as Kirigami
+import "serverUtils.js" as Utils
 
 Item {
     id: root
@@ -13,161 +14,61 @@ Item {
     implicitHeight: Math.min(540, col.implicitHeight)
 
     property string cfg_savedServers: "[]"
+    property bool settingsReady: false
 
     Settings {
         id: sharedSettings
         category: "io.github.veiskiboi.servercheck.minimal"
 
-        property string servers: ""
-        property int refreshInterval: 10
+        property string servers: "[]"
+        property int refreshInterval: Utils.DEFAULT_REFRESH_INTERVAL
         property string checkMethods: "[\"http\"]"
     }
 
     Settings {
         id: statusSettings
         category: "io.github.veiskiboi.servercheck.status"
-
-        property string results: "{}"
     }
 
     ListModel {
         id: serverModel
     }
 
-    Timer {
-        interval: 1500
-        repeat: true
-        running: true
-
-        onTriggered: {
-            sharedSettings.sync()
-
-            const interval = Math.max(
-                1,
-                Number(sharedSettings.value("refreshInterval", 10)) || 10
-            )
-            if (refreshIntervalField.value !== interval && !refreshIntervalField.activeFocus) {
-                refreshIntervalField.value = interval
-            }
-
-            if (!httpCheckBox.activeFocus && !netcatCheckBox.activeFocus) {
-                const list = root.normalizeMethodsList(
-                    sharedSettings.value("checkMethods", "[\"http\"]")
-                )
-                const wantHttp = list.indexOf("http") !== -1
-                const wantNetcat = list.indexOf("netcat") !== -1
-                if (httpCheckBox.checked !== wantHttp) {
-                    httpCheckBox.checked = wantHttp
-                }
-                if (netcatCheckBox.checked !== wantNetcat) {
-                    netcatCheckBox.checked = wantNetcat
-                }
-            }
-
-            const sharedRaw = sharedSettings.value("servers", "")
-            if (sharedRaw !== undefined && String(sharedRaw) !== "") {
-                const sharedNorm = root.normalizeServersJson(sharedRaw)
-                const currentNorm = root.normalizeServersJson(root.cfg_savedServers)
-                if (sharedNorm !== currentNorm || sharedNorm !== root.modelToJson()) {
-                    root.setServersJson(sharedNorm, false)
-                }
-            }
-
-            root.applySharedStatuses()
-        }
-    }
-
-    function normalizeServersJson(raw) {
-        try {
-            const parsed = JSON.parse(raw || "[]")
-
-            if (!Array.isArray(parsed))
-                return "[]"
-
-            const list = []
-            for (const item of parsed) {
-                const address = String(item.address || "").trim()
-                if (!address)
-                    continue
-                list.push({
-                    address: address,
-                    port: Number(item.port || 0)
-                })
-            }
-
-            return JSON.stringify(list)
-        } catch (e) {
-            console.error("Failed to parse servers JSON:", e)
-            return "[]"
-        }
-    }
-
-    function normalizeMethodsList(raw) {
-        const valid = ["http", "netcat"]
-        let parsed = raw
-
-        if (typeof raw === "string") {
-            const trimmed = raw.trim()
-            if (!trimmed)
-                return ["http"]
-            try {
-                parsed = JSON.parse(trimmed)
-            } catch (e) {
-                parsed = ["http"]
-            }
-        }
-
-        if (!Array.isArray(parsed))
-            return ["http"]
-
-        const ordered = []
-        for (const m of valid) {
-            if (parsed.indexOf(m) !== -1 && ordered.indexOf(m) === -1)
-                ordered.push(m)
-        }
-
-        return ordered
-    }
-
-    function saveCheckMethods() {
+    function currentSelectedMethods() {
         const selected = []
+
         if (httpCheckBox.checked)
             selected.push("http")
+
         if (netcatCheckBox.checked)
             selected.push("netcat")
 
-        const serialized = JSON.stringify(selected)
-        sharedSettings.setValue("checkMethods", serialized)
+        return selected
+    }
+
+    function saveCheckMethods() {
+        if (!root.settingsReady)
+            return
+
+        const serialized = JSON.stringify(
+            root.currentSelectedMethods()
+        )
+
         sharedSettings.checkMethods = serialized
+        sharedSettings.setValue("checkMethods", serialized)
         sharedSettings.sync()
     }
 
     function loadCheckMethods() {
-        sharedSettings.sync()
-        const list = normalizeMethodsList(
-            sharedSettings.value("checkMethods", "[\"http\"]")
+        const raw = sharedSettings.value(
+            "checkMethods",
+            "[\"http\"]"
         )
 
-        httpCheckBox.checked = list.indexOf("http") !== -1
-        netcatCheckBox.checked = list.indexOf("netcat") !== -1
-    }
+        const methods = Utils.normalizeMethodsList(raw)
 
-    function parseResultsMap(raw) {
-        try {
-            const parsed = JSON.parse(raw || "{}")
-
-            return parsed &&
-                typeof parsed === "object" &&
-                !Array.isArray(parsed)
-                    ? parsed : {}
-        } catch (e) {
-            console.error("Failed to parse status results:", e)
-            return {}
-        }
-    }
-
-    function serverKey(address, port) {
-        return String(address || "").trim() + ":" + Number(port || 0)
+        httpCheckBox.checked = methods.indexOf("http") !== -1
+        netcatCheckBox.checked = methods.indexOf("netcat") !== -1
     }
 
     function modelToJson() {
@@ -185,55 +86,16 @@ Item {
         return JSON.stringify(list)
     }
 
-    function getStatusColor(status) {
-        if (status === "Online" || status === "Redirect")
-            return Kirigami.Theme.positiveTextColor
-
-        if (status === "Offline" || status === "Server error")
-            return Kirigami.Theme.negativeTextColor
-
-        return Kirigami.Theme.textColor
-    }
-
-    function formatTimestamp(timestamp) {
-        const ts = Number(timestamp || 0)
-        if (ts <= 0)
-            return qsTr("Never")
-
-        return new Date(ts).toLocaleString(
-            Qt.locale(), "yyyy-MM-dd HH:mm:ss"
-        )
-    }
-
-    function applySharedStatuses() {
-        statusSettings.sync()
-
-        const map = parseResultsMap(
-            statusSettings.value("results", "{}")
-        )
-
-        for (let i = 0; i < serverModel.count; i++) {
-            const server = serverModel.get(i)
-            const res = map[serverKey(server.address, server.port)]
-
-            if (!res)
-                continue
-
-            serverModel.setProperty(i, "status", String(res.status || "Unknown"))
-            serverModel.setProperty(i, "statusCode", Number(res.statusCode || 0))
-            serverModel.setProperty(i, "lastRequest", String(Number(res.lastRequest || 0)))
-            serverModel.setProperty(i, "lastStatusUpdate", String(Number(res.lastStatusUpdate || 0)))
-        }
-    }
-
     function setServersJson(rawJson, writeShared) {
-        const normalized = normalizeServersJson(rawJson)
+        const normalized = Utils.normalizeServersJson(
+            rawJson || "[]"
+        )
 
         root.cfg_savedServers = normalized
 
         statusSettings.sync()
 
-        const savedResults = parseResultsMap(
+        const savedResults = Utils.parseResultsMap(
             statusSettings.value("results", "{}")
         )
 
@@ -245,7 +107,9 @@ Item {
             const address = String(item.address || "")
             const port = Number(item.port || 0)
 
-            const res = savedResults[serverKey(address, port)] || {}
+            const res = savedResults[
+                Utils.serverKey(address, port)
+            ] || {}
 
             serverModel.append({
                 address: address,
@@ -253,34 +117,44 @@ Item {
                 status: String(res.status || "Unknown"),
                 statusCode: Number(res.statusCode || 0),
                 lastRequest: String(Number(res.lastRequest || 0)),
-                lastStatusUpdate: String(Number(res.lastStatusUpdate || 0))
+                lastStatusUpdate: String(
+                    Number(res.lastStatusUpdate || 0)
+                )
             })
         }
 
         if (writeShared) {
-            sharedSettings.setValue("servers", normalized)
             sharedSettings.servers = normalized
+            sharedSettings.setValue("servers", normalized)
             sharedSettings.sync()
+
+            console.log("Server list saved:", normalized)
         }
     }
 
     function addServer() {
         const address = addressField.text.trim()
-        const port = Number(portField.text.trim() || 0)
+        const port = parseInt(portField.text.trim(), 10) || 0
 
         if (!address)
             return
 
-        const list = JSON.parse(
-            normalizeServersJson(root.cfg_savedServers)
-        )
+        const list = JSON.parse(root.modelToJson())
+
+        for (const server of list) {
+            if (server.address === address &&
+                server.port === port) {
+                console.log("Server already exists:", address, port)
+                return
+            }
+        }
 
         list.push({
             address: address,
             port: port
         })
 
-        setServersJson(JSON.stringify(list), true)
+        root.setServersJson(JSON.stringify(list), true)
 
         addressField.clear()
         portField.clear()
@@ -292,50 +166,146 @@ Item {
 
         serverModel.remove(index)
 
-        setServersJson(modelToJson(), true)
+        root.setServersJson(root.modelToJson(), true)
     }
 
     function updateRefreshInterval(value) {
-        const interval = Math.max(1, Number(value) || 10)
+        if (!root.settingsReady)
+            return
+
+        const interval = Utils.normalizeRefreshInterval(value)
 
         sharedSettings.refreshInterval = interval
         sharedSettings.setValue("refreshInterval", interval)
         sharedSettings.sync()
+
+        console.log("Refresh interval saved:", interval)
     }
+
+    function loadRefreshInterval() {
+        sharedSettings.sync()
+
+        return Utils.normalizeRefreshInterval(
+            sharedSettings.value(
+                "refreshInterval",
+                Utils.DEFAULT_REFRESH_INTERVAL
+            )
+        )
+    }
+
+    //Status colors
+    function getStatusColor(status) {
+        if (status === "Online" || status === "Redirect")
+            return Kirigami.Theme.positiveTextColor
+
+        if (status === "Offline" ||
+            status === "Server error" ||
+            status === "Client error")
+            return Kirigami.Theme.negativeTextColor
+
+        return Kirigami.Theme.textColor
+    }
+
+    //Time formatting
+    function formatTimestamp(timestamp) {
+        const ts = Number(timestamp || 0)
+
+        if (ts <= 0)
+            return qsTr("Never")
+
+        return new Date(ts).toLocaleString(
+            Qt.locale(),
+            "yyyy-MM-dd HH:mm:ss"
+        )
+    }
+
+    function applySharedStatuses() {
+        statusSettings.sync()
+
+        const map = Utils.parseResultsMap(
+            statusSettings.value("results", "{}")
+        )
+
+        for (let i = 0; i < serverModel.count; i++) {
+            const server = serverModel.get(i)
+
+            const key = Utils.serverKey(
+                server.address,
+                server.port
+            )
+
+            const res = map[key]
+
+            serverModel.setProperty(
+                i,
+                "status",
+                res ? String(res.status || "Unknown") : "Unknown"
+            )
+
+            serverModel.setProperty(
+                i,
+                "statusCode",
+                res ? Number(res.statusCode || 0) : 0
+            )
+
+            serverModel.setProperty(
+                i,
+                "lastRequest",
+                res ? String(Number(res.lastRequest || 0)) : "0"
+            )
+
+            serverModel.setProperty(
+                i,
+                "lastStatusUpdate",
+                res ? String(Number(res.lastStatusUpdate || 0)) : "0"
+            )
+        }
+    }
+
+    //Status clock
+    Timer {
+        interval: 1500
+        repeat: true
+        running: root.settingsReady
+
+        onTriggered: root.applySharedStatuses()
+    }
+
 
     Component.onCompleted: {
         sharedSettings.sync()
         statusSettings.sync()
 
-        const sharedRaw = sharedSettings.value("servers", "")
-        const sharedNorm = normalizeServersJson(sharedRaw)
-        const cfgNorm = normalizeServersJson(root.cfg_savedServers)
-
-        if (sharedRaw !== undefined && String(sharedRaw) !== "") {
-            setServersJson(sharedNorm, false)
-        } else {
-            setServersJson(cfgNorm, true)
-        }
-
-        refreshIntervalField.value = Math.max(
-            1,
-            Number(sharedSettings.value("refreshInterval", 10)) || 10
+        const sharedRaw = sharedSettings.value(
+            "servers",
+            "[]"
         )
 
-        loadCheckMethods()
+        root.setServersJson(sharedRaw, false)
 
-        applySharedStatuses()
+        refreshIntervalField.value = root.loadRefreshInterval()
+
+        root.loadCheckMethods()
+
+        root.settingsReady = true
+
+        root.applySharedStatuses()
     }
 
+    //Layout of configuration page
     ColumnLayout {
         id: col
 
         anchors.left: parent.left
         anchors.right: parent.right
-        height: parent.height > 0 ? parent.height : implicitHeight
+
+        height: parent.height > 0
+            ? parent.height
+            : implicitHeight
 
         spacing: Kirigami.Units.smallSpacing
 
+        //Add server
         RowLayout {
             Layout.fillWidth: true
 
@@ -362,6 +332,7 @@ Item {
             }
         }
 
+        //Display refresh interval
         RowLayout {
             Layout.fillWidth: true
 
@@ -376,7 +347,7 @@ Item {
                 from: 1
                 to: 3600
                 editable: true
-                value: 10
+                value: Utils.DEFAULT_REFRESH_INTERVAL
 
                 onValueModified: {
                     root.updateRefreshInterval(value)
@@ -389,6 +360,7 @@ Item {
             }
         }
 
+        //Display check methods
         RowLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.largeSpacing
@@ -398,13 +370,20 @@ Item {
                 Layout.fillWidth: true
             }
 
+            Label {
+                visible: !httpCheckBox.checked && !netcatCheckBox.checked
+                text: qsTr("No methods selected, scan paused")
+                color: Kirigami.Theme.negativeTextColor
+                font.pointSize: Kirigami.Theme.smallFont.pointSize
+            }
+
             CheckBox {
                 id: httpCheckBox
 
                 text: qsTr("HTTP")
                 checked: true
 
-                onToggled: root.saveCheckMethods()
+                onClicked: root.saveCheckMethods()
             }
 
             CheckBox {
@@ -413,10 +392,11 @@ Item {
                 text: qsTr("Netcat")
                 checked: false
 
-                onToggled: root.saveCheckMethods()
+                onClicked: root.saveCheckMethods()
             }
         }
 
+        //Display servers layout
         RowLayout {
             Layout.fillWidth: true
 
@@ -427,20 +407,10 @@ Item {
             }
 
             Button {
-                text: qsTr("Refresh")
+                text: qsTr("Refresh statuses")
                 icon.name: "view-refresh"
 
-                onClicked: {
-                    sharedSettings.sync()
-
-                    const raw = sharedSettings.value(
-                        "servers",
-                        root.cfg_savedServers
-                    )
-
-                    root.setServersJson(raw, false)
-                    root.applySharedStatuses()
-                }
+                onClicked: root.applySharedStatuses()
             }
         }
 
@@ -450,6 +420,7 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: 140
+
             clip: true
 
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -472,14 +443,18 @@ Item {
                     required property string lastRequest
                     required property string lastStatusUpdate
 
-                    readonly property double lastRequestMs: Number(serverDelegate.lastRequest || 0)
-                    readonly property double lastStatusUpdateMs: Number(serverDelegate.lastStatusUpdate || 0)
+                    readonly property double lastRequestMs:
+                        Number(serverDelegate.lastRequest || 0)
+
+                    readonly property double lastStatusUpdateMs:
+                        Number(serverDelegate.lastStatusUpdate || 0)
 
                     width: serverListView.width - (
                         serverScrollView.ScrollBar.vertical.visible
                             ? serverScrollView.ScrollBar.vertical.width
                             : 0
                     )
+
                     spacing: 2
 
                     RowLayout {
@@ -487,7 +462,8 @@ Item {
 
                         Label {
                             text: serverDelegate.port > 0
-                                ? serverDelegate.address + ":" + serverDelegate.port
+                                ? serverDelegate.address + ":" +
+                                  serverDelegate.port
                                 : serverDelegate.address
 
                             font.bold: true
@@ -498,10 +474,13 @@ Item {
                         Label {
                             text: serverDelegate.status +
                                 (serverDelegate.statusCode > 0
-                                    ? " (" + serverDelegate.statusCode + ")"
+                                    ? " (" +
+                                      serverDelegate.statusCode + ")"
                                     : "")
 
-                            color: root.getStatusColor(serverDelegate.status)
+                            color: root.getStatusColor(
+                                serverDelegate.status
+                            )
                         }
 
                         Button {
@@ -515,23 +494,33 @@ Item {
                             icon.name: "list-remove"
                             display: AbstractButton.IconOnly
 
-                            onClicked: root.removeServer(serverDelegate.index)
+                            onClicked: root.removeServer(
+                                serverDelegate.index
+                            )
                         }
                     }
 
                     Label {
                         text: qsTr("Last request: ") +
-                            root.formatTimestamp(serverDelegate.lastRequestMs)
+                            root.formatTimestamp(
+                                serverDelegate.lastRequestMs
+                            )
 
-                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        font.pointSize:
+                            Kirigami.Theme.smallFont.pointSize
+
                         color: Kirigami.Theme.disabledTextColor
                     }
 
                     Label {
                         text: qsTr("Last status update: ") +
-                            root.formatTimestamp(serverDelegate.lastStatusUpdateMs)
+                            root.formatTimestamp(
+                                serverDelegate.lastStatusUpdateMs
+                            )
 
-                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        font.pointSize:
+                            Kirigami.Theme.smallFont.pointSize
+
                         color: Kirigami.Theme.disabledTextColor
                     }
                 }
