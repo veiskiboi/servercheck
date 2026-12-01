@@ -33,7 +33,7 @@ Two ways to install **Server Check**:
 
 ## Screenshots
 
-<img width="838" height="735" alt="Server Check overview" src="https://github.com/user-attachments/assets/39a1e92d-e8b4-4ea8-bd8d-f2aa71e8c6bc" />
+<img width="818" height="675" alt="Screenshot_20261201_222618" src="https://github.com/user-attachments/assets/9622d993-276c-4bb3-bcb4-ba2acb991412" />
 
 <img width="887" height="1321" alt="Server Check configuration" src="https://github.com/user-attachments/assets/732b8bcf-49f8-4963-be65-68529783faf0" />
 
