@@ -7,7 +7,7 @@
             }
         ],
         "Category": "Utilities",
-        "Description": "Test and display server and host connectivity (local & remote).",
+        "Description": "Easily monitor servers and services on your network, with real-time connectivity status",
         "Icon": "network-server",
         "Id": "io.github.veiskiboi.servercheck",
         "Name": "Server Check",

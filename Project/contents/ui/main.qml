@@ -6,14 +6,17 @@ import QtQuick.Layouts
 import QtCore
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
+import org.kde.plasma.plasma5support as Plasma5Support
 
 PlasmoidItem {
     id: root
 
     property string currentServersJson: "[]"
+    property string currentCheckMethodsJson: "[\"http\"]"
     property bool isOffline: false
     property int refreshIntervalSeconds: 10
     property double nextRefreshAt: 0
+    property var pendingNetcatCallbacks: ({})
 
     Settings {
         id: sharedSettings
@@ -21,6 +24,7 @@ PlasmoidItem {
 
         property string servers: ""
         property int refreshInterval: 10
+        property string checkMethods: "[\"http\"]"
     }
 
     Settings {
@@ -34,6 +38,24 @@ PlasmoidItem {
         id: serverModel
     }
 
+    Plasma5Support.DataSource {
+        id: executableSource
+        engine: "executable"
+        connectedSources: []
+
+        onNewData: function(sourceName, data) {
+            const exitCode = Number(data["exit code"] !== undefined ? data["exit code"] : -1)
+            disconnectSource(sourceName)
+
+            const callbacks = root.pendingNetcatCallbacks[sourceName] || []
+            delete root.pendingNetcatCallbacks[sourceName]
+
+            for (const cb of callbacks) {
+                cb(exitCode === 0)
+            }
+        }
+    }
+
     Timer {
         interval: 1000
         repeat: true
@@ -45,11 +67,51 @@ PlasmoidItem {
     function normalizeServersJson(raw) {
         try {
             const parsed = JSON.parse(raw || "[]")
-            return Array.isArray(parsed) ? JSON.stringify(parsed) : "[]"
+            if (!Array.isArray(parsed))
+                return "[]"
+
+            const list = []
+            for (const item of parsed) {
+                const address = String(item.address || "").trim()
+                if (!address)
+                    continue
+                list.push({
+                    address: address,
+                    port: Number(item.port || 0)
+                })
+            }
+
+            return JSON.stringify(list)
         } catch (e) {
             console.error("Failed to parse servers JSON:", e)
             return "[]"
         }
+    }
+
+    function normalizeMethodsList(raw) {
+        const valid = ["http", "netcat"]
+        let parsed = raw
+
+        if (typeof raw === "string") {
+            const trimmed = raw.trim()
+            if (!trimmed)
+                return ["http"]
+            try {
+                parsed = JSON.parse(trimmed)
+            } catch (e) {
+                parsed = ["http"]
+            }
+        }
+
+        if (!Array.isArray(parsed))
+            return ["http"]
+
+        const ordered = []
+        for (const m of valid) {
+            if (parsed.indexOf(m) !== -1 && ordered.indexOf(m) === -1)
+                ordered.push(m)
+        }
+        return ordered
     }
 
     function parseResultsMap(raw) {
@@ -65,6 +127,35 @@ PlasmoidItem {
 
     function serverKey(address, port) {
         return String(address || "").trim() + ":" + Number(port || 0)
+    }
+
+    function extractHostname(address) {
+        let host = String(address || "").trim()
+        host = host.replace(/^https?:\/\//i, "")
+        host = host.split("/")[0].split("?")[0].split("#")[0]
+        if (host.startsWith("[")) {
+            const endBracket = host.indexOf("]")
+            return endBracket !== -1 ? host.slice(1, endBracket) : host
+        }
+        return host.split(":")[0]
+    }
+
+    function resolvePort(address, port) {
+        const explicit = Number(port || 0)
+        if (explicit > 0)
+            return explicit
+        if (/^https:\/\//i.test(String(address || "").trim()))
+            return 443
+        return 80
+    }
+
+    function buildNetcatCommand(address, port) {
+        const host = extractHostname(address)
+        const targetPort = resolvePort(address, port)
+        if (!host || targetPort <= 0)
+            return ""
+        const safeHost = host.replace(/[^a-zA-Z0-9._:-]/g, "")
+        return "nc -zv -w 2 " + safeHost + " " + targetPort
     }
 
     function buildRequestUrl(address, port) {
@@ -141,16 +232,34 @@ PlasmoidItem {
     }
 
     function publishServerStatuses() {
+        statusSettings.sync()
+        const existing = parseResultsMap(statusSettings.value("results", "{}"))
         const results = {}
 
         for (let i = 0; i < serverModel.count; i++) {
             const server = serverModel.get(i)
+            const key = serverKey(server.address, server.port)
+            const prev = existing[key] || {}
 
-            results[serverKey(server.address, server.port)] = {
-                status: server.status,
-                statusCode: server.statusCode,
-                lastRequest: server.lastRequest,
-                lastStatusUpdate: server.lastStatusUpdate
+            const localReq = Number(server.lastRequest || 0)
+            const localUpd = Number(server.lastStatusUpdate || 0)
+            const prevReq = Number(prev.lastRequest || 0)
+            const prevUpd = Number(prev.lastStatusUpdate || 0)
+
+            if (localUpd >= prevUpd && localReq >= prevReq) {
+                results[key] = {
+                    status: server.status,
+                    statusCode: Number(server.statusCode || 0),
+                    lastRequest: localReq,
+                    lastStatusUpdate: localUpd
+                }
+            } else {
+                results[key] = {
+                    status: String(prev.status || server.status || "Unknown"),
+                    statusCode: Number(prev.statusCode !== undefined ? prev.statusCode : (server.statusCode || 0)),
+                    lastRequest: Math.max(localReq, prevReq),
+                    lastStatusUpdate: Math.max(localUpd, prevUpd)
+                }
             }
         }
 
@@ -161,7 +270,37 @@ PlasmoidItem {
         statusSettings.sync()
     }
 
-    function updateServerResult(address, port, result) {
+    function syncStatusesFromShared() {
+        statusSettings.sync()
+        const savedResults = parseResultsMap(statusSettings.value("results", "{}"))
+        let changed = false
+
+        for (let i = 0; i < serverModel.count; i++) {
+            const server = serverModel.get(i)
+            const entry = savedResults[serverKey(server.address, server.port)]
+            if (!entry)
+                continue
+
+            const remoteReq = Number(entry.lastRequest || 0)
+            const remoteUpd = Number(entry.lastStatusUpdate || 0)
+            const localReq = Number(server.lastRequest || 0)
+            const localUpd = Number(server.lastStatusUpdate || 0)
+
+            if (remoteUpd > localUpd || remoteReq > localReq) {
+                serverModel.setProperty(i, "status", String(entry.status || server.status || "Unknown"))
+                serverModel.setProperty(i, "statusCode", Number(entry.statusCode || 0))
+                serverModel.setProperty(i, "lastRequest", String(Math.max(localReq, remoteReq)))
+                serverModel.setProperty(i, "lastStatusUpdate", String(Math.max(localUpd, remoteUpd)))
+                changed = true
+            }
+        }
+
+        if (changed) {
+            updateOfflineStatus()
+        }
+    }
+
+    function updateServerResult(address, port, result, persist) {
         const targetPort = Number(port || 0)
 
         for (let i = 0; i < serverModel.count; i++) {
@@ -170,29 +309,41 @@ PlasmoidItem {
             if (server.address === address &&
                 Number(server.port) === targetPort) {
 
-                serverModel.setProperty(i, "status", result.status)
+                serverModel.setProperty(i, "status", String(result.status || "Unknown"))
                 serverModel.setProperty(i, "statusCode", Number(result.statusCode || 0))
-                serverModel.setProperty(i, "lastRequest", Number(result.lastRequest || 0))
-                serverModel.setProperty(i, "lastStatusUpdate", Number(result.lastStatusUpdate || 0))
+                serverModel.setProperty(i, "lastRequest", String(Number(result.lastRequest || 0)))
+                serverModel.setProperty(i, "lastStatusUpdate", String(Number(result.lastStatusUpdate || 0)))
 
                 break
             }
         }
 
         updateOfflineStatus()
-        publishServerStatuses()
+
+        if (persist) {
+            publishServerStatuses()
+        }
     }
 
-    function checkServer(address, port, onFinished) {
-        const targetPort = Number(port || 0)
-        const url = buildRequestUrl(address, targetPort)
-
-        if (!url) {
-            if (onFinished)
-                onFinished()
-
+    function runNetcatCheck(address, port, callback) {
+        const cmd = buildNetcatCommand(address, port)
+        if (!cmd) {
+            callback(false)
             return
         }
+
+        if (!root.pendingNetcatCallbacks[cmd]) {
+            root.pendingNetcatCallbacks[cmd] = []
+        }
+        root.pendingNetcatCallbacks[cmd].push(callback)
+
+        if (executableSource.connectedSources.indexOf(cmd) === -1) {
+            executableSource.connectSource(cmd)
+        }
+    }
+
+    function checkServerNetcatOnly(address, port, onFinished) {
+        const targetPort = Number(port || 0)
 
         let previous = {}
 
@@ -205,8 +356,8 @@ PlasmoidItem {
                 previous = {
                     status: server.status,
                     statusCode: server.statusCode,
-                    lastRequest: server.lastRequest,
-                    lastStatusUpdate: server.lastStatusUpdate
+                    lastRequest: Number(server.lastRequest || 0),
+                    lastStatusUpdate: Number(server.lastStatusUpdate || 0)
                 }
 
                 break
@@ -215,51 +366,133 @@ PlasmoidItem {
 
         const result = {
             status: previous.status || "Unknown",
-            statusCode: Number(previous.statusCode || 0),
+            statusCode: 0,
             lastRequest: Date.now(),
             lastStatusUpdate: Number(previous.lastStatusUpdate || 0)
         }
 
-        updateServerResult(address, targetPort, result)
+        updateServerResult(address, targetPort, result, false)
 
-        const request = new XMLHttpRequest()
-        let finished = false
-
-        request.timeout = 5000
-
-        function finish() {
-            if (finished)
-                return
-
-            finished = true
-
-            const code = Number(request.status || 0)
-
-            result.statusCode = code
-            result.status = getStatusCategory(code)
+        runNetcatCheck(address, targetPort, function(ok) {
+            result.statusCode = 0
+            result.status = ok ? "Online" : "Offline"
             result.lastStatusUpdate = Date.now()
+            updateServerResult(address, targetPort, result, true)
 
-            updateServerResult(address, targetPort, result)
+            if (onFinished)
+                onFinished()
+        })
+    }
+
+    function checkServer(address, port, onFinished) {
+        const targetPort = Number(port || 0)
+        const methods = normalizeMethodsList(root.currentCheckMethodsJson)
+        const useHttp = methods.indexOf("http") !== -1
+        const useNetcat = methods.indexOf("netcat") !== -1
+
+        let previous = {}
+
+        for (let i = 0; i < serverModel.count; i++) {
+            const server = serverModel.get(i)
+
+            if (server.address === address &&
+                Number(server.port) === targetPort) {
+
+                previous = {
+                    status: server.status,
+                    statusCode: server.statusCode,
+                    lastRequest: Number(server.lastRequest || 0),
+                    lastStatusUpdate: Number(server.lastStatusUpdate || 0)
+                }
+
+                break
+            }
+        }
+
+        const result = {
+            status: previous.status || "Unknown",
+            statusCode: 0,
+            lastRequest: Date.now(),
+            lastStatusUpdate: Number(previous.lastStatusUpdate || 0)
+        }
+
+        updateServerResult(address, targetPort, result, false)
+
+        function complete(statusText, code) {
+            result.statusCode = Number(code || 0)
+            result.status = statusText
+            result.lastStatusUpdate = Date.now()
+            updateServerResult(address, targetPort, result, true)
 
             if (onFinished)
                 onFinished()
         }
 
-        request.onreadystatechange = function() {
-            if (request.readyState === XMLHttpRequest.DONE)
-                finish()
+        function tryNetcat() {
+            if (!useNetcat) {
+                complete("Offline", 0)
+                return
+            }
+
+            runNetcatCheck(address, targetPort, function(ok) {
+                complete(ok ? "Online" : "Offline", 0)
+            })
         }
 
-        request.onerror = finish
-        request.ontimeout = finish
-        request.onabort = finish
+        if (useHttp) {
+            const url = buildRequestUrl(address, targetPort)
 
-        try {
-            request.open("GET", url, true)
-            request.send()
-        } catch (error) {
-            console.error("Request failed:", error)
-            finish()
+            if (!url) {
+                if (useNetcat) {
+                    tryNetcat()
+                } else {
+                    complete("Offline", 0)
+                }
+                return
+            }
+
+            const request = new XMLHttpRequest()
+            let finished = false
+
+            request.timeout = 5000
+
+            function finishHttp() {
+                if (finished)
+                    return
+
+                finished = true
+
+                const code = Number(request.status || 0)
+
+                if (code === 200) {
+                    complete("Online", 200)
+                } else if (code !== 0) {
+                    complete(getStatusCategory(code), code)
+                } else if (useNetcat) {
+                    tryNetcat()
+                } else {
+                    complete("Offline", 0)
+                }
+            }
+
+            request.onreadystatechange = function() {
+                if (request.readyState === XMLHttpRequest.DONE)
+                    finishHttp()
+            }
+
+            request.onerror = finishHttp
+            request.ontimeout = finishHttp
+            request.onabort = finishHttp
+
+            try {
+                request.open("GET", url, true)
+                request.send()
+            } catch (error) {
+                console.error("Request failed:", error)
+                finishHttp()
+            }
+        } else {
+            tryNetcat()
         }
     }
 
@@ -298,10 +531,10 @@ PlasmoidItem {
             serverModel.append({
                 address: address,
                 port: port,
-                status: result.status || "Unknown",
+                status: String(result.status || "Unknown"),
                 statusCode: Number(result.statusCode || 0),
-                lastRequest: Number(result.lastRequest || 0),
-                lastStatusUpdate: Number(result.lastStatusUpdate || 0)
+                lastRequest: String(Number(result.lastRequest || 0)),
+                lastStatusUpdate: String(Number(result.lastStatusUpdate || 0))
             })
         }
 
@@ -338,20 +571,33 @@ PlasmoidItem {
 
         root.refreshIntervalSeconds = interval
 
+        const rawMethods = sharedSettings.value("checkMethods", "[\"http\"]")
+        const normalizedMethods = JSON.stringify(normalizeMethodsList(rawMethods))
+        let methodsChanged = false
+
+        if (normalizedMethods !== root.currentCheckMethodsJson) {
+            root.currentCheckMethodsJson = normalizedMethods
+            methodsChanged = true
+        }
+
         const sharedRaw = sharedSettings.value("servers", "")
         const cfgRaw = Plasmoid.configuration.savedServers
 
         const raw = sharedRaw !== undefined && String(sharedRaw) !== ""
-            ? sharedRaw
-            : cfgRaw
+            ? String(sharedRaw)
+            : String(cfgRaw || "")
 
         const normalized = normalizeServersJson(raw)
+        let serversChanged = false
 
         if (normalized !== root.currentServersJson) {
             applyServersJson(normalized, false)
+            serversChanged = true
+        } else {
+            syncStatusesFromShared()
         }
 
-        if (Date.now() >= root.nextRefreshAt) {
+        if (methodsChanged || serversChanged || Date.now() >= root.nextRefreshAt) {
             root.nextRefreshAt = Date.now() + interval * 1000
             checkServers()
         }
@@ -390,6 +636,8 @@ PlasmoidItem {
     }
 
     Component.onCompleted: {
+        sharedSettings.sync()
+        statusSettings.sync()
         root.nextRefreshAt = 0
         root.pollSharedSettings()
     }
@@ -442,6 +690,7 @@ PlasmoidItem {
                     icon.name: "view-refresh"
 
                     onClicked: {
+                        root.pollSharedSettings()
                         root.nextRefreshAt = Date.now() +
                             root.refreshIntervalSeconds * 1000
 
@@ -473,8 +722,11 @@ PlasmoidItem {
                     required property int port
                     required property string status
                     required property int statusCode
-                    required property double lastRequest
-                    required property double lastStatusUpdate
+                    required property string lastRequest
+                    required property string lastStatusUpdate
+
+                    readonly property double lastRequestMs: Number(serverDelegate.lastRequest || 0)
+                    readonly property double lastStatusUpdateMs: Number(serverDelegate.lastStatusUpdate || 0)
 
                     width: ListView.view.width
                     spacing: 2
@@ -501,8 +753,22 @@ PlasmoidItem {
                         }
 
                         Button {
+                            icon.name: "network-connect"
+                            display: AbstractButton.IconOnly
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Run Netcat check")
+
+                            onClicked: root.checkServerNetcatOnly(
+                                serverDelegate.address,
+                                serverDelegate.port
+                            )
+                        }
+
+                        Button {
                             icon.name: "view-refresh"
                             display: AbstractButton.IconOnly
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Refresh check")
 
                             onClicked: root.checkServer(
                                 serverDelegate.address,
@@ -513,6 +779,8 @@ PlasmoidItem {
                         Button {
                             icon.name: "list-remove"
                             display: AbstractButton.IconOnly
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Remove server")
 
                             onClicked: root.removeServerAt(serverDelegate.index)
                         }
@@ -520,8 +788,8 @@ PlasmoidItem {
 
                     Label {
                         text: qsTr("Last request: ") +
-                            (serverDelegate.lastRequest > 0
-                                ? new Date(serverDelegate.lastRequest).toLocaleString(
+                            (serverDelegate.lastRequestMs > 0
+                                ? new Date(serverDelegate.lastRequestMs).toLocaleString(
                                     Qt.locale(), "yyyy-MM-dd HH:mm:ss")
                                 : qsTr("Never"))
 
@@ -531,8 +799,8 @@ PlasmoidItem {
 
                     Label {
                         text: qsTr("Last status update: ") +
-                            (serverDelegate.lastStatusUpdate > 0
-                                ? new Date(serverDelegate.lastStatusUpdate).toLocaleString(
+                            (serverDelegate.lastStatusUpdateMs > 0
+                                ? new Date(serverDelegate.lastStatusUpdateMs).toLocaleString(
                                     Qt.locale(), "yyyy-MM-dd HH:mm:ss")
                                 : qsTr("Never"))
 
