@@ -43,6 +43,10 @@ PlasmoidItem {
     // Netcat callback storage
     property var pendingNetcatCallbacks: ({})
 
+    // Used exclusively by the compact offline indicator.
+    property var netcatResults: ({})
+    property bool isOffline: false
+
     Plasma5Support.DataSource {
         id: executableSource
 
@@ -145,6 +149,68 @@ PlasmoidItem {
         )
     }
 
+    // Compact offline indicator logic only.
+    function updateOfflineIndicator() {
+        const methods = root.getCheckMethods()
+
+        const useHttp = methods.indexOf("http") !== -1
+        const useNetcat = methods.indexOf("netcat") !== -1
+
+        if (!useHttp && !useNetcat) {
+            root.isOffline = false
+            return
+        }
+
+        let offline = false
+
+        for (let i = 0; i < serverModel.count; i++) {
+            const server = serverModel.get(i)
+
+            const key = Utils.serverKey(
+                server.address,
+                server.port
+            )
+
+            const statusCode = Number(server.statusCode || 0)
+
+            // An actual HTTP response always takes priority.
+            if (useHttp && statusCode > 0) {
+                if (Utils.getStatusCategory(statusCode) !== "Online") {
+                    offline = true
+                    break
+                }
+
+                // HTTP confirms this server is online.
+                continue
+            }
+
+            // No HTTP response: fall back to Netcat.
+            if (useNetcat) {
+                const netcatKnown =
+                    root.netcatResults[key] !== undefined
+
+                // Wait for Netcat to finish.
+                if (!netcatKnown)
+                    continue
+
+                if (root.netcatResults[key] === false) {
+                    offline = true
+                    break
+                }
+
+                // Netcat confirms this server is reachable.
+                continue
+            }
+
+            // HTTP only, but no HTTP response.
+            if (useHttp && server.status !== "Unknown") {
+                offline = true
+                break
+            }
+        }
+
+        root.isOffline = offline
+    }
     function applySharedStatuses() {
         statusSettings.sync()
 
@@ -189,6 +255,8 @@ PlasmoidItem {
                 Number(result.lastStatusUpdate || 0)
             )
         }
+
+        root.updateOfflineIndicator()
     }
 
     function updateModelStatus(address, port, result) {
@@ -213,6 +281,8 @@ PlasmoidItem {
                 "lastStatusUpdate",
                 result.lastStatusUpdate
             )
+
+            root.updateOfflineIndicator()
 
             return
         }
@@ -261,7 +331,16 @@ PlasmoidItem {
         if (!root.pendingNetcatCallbacks[cmd])
             root.pendingNetcatCallbacks[cmd] = []
 
-        root.pendingNetcatCallbacks[cmd].push(callback)
+        root.pendingNetcatCallbacks[cmd].push(function(success) {
+            root.netcatResults[
+                Utils.serverKey(address, port)
+            ] = success
+
+            root.updateOfflineIndicator()
+
+            if (callback)
+                callback(success)
+        })
 
         if (executableSource.connectedSources.indexOf(cmd) === -1) {
             console.log("Starting Netcat:", cmd)
@@ -555,6 +634,14 @@ PlasmoidItem {
         Kirigami.Icon {
             anchors.fill: parent
             source: "network-server"
+        }
+
+        Kirigami.Icon {
+            visible: root.isOffline
+            anchors.centerIn: parent
+            width: Kirigami.Units.iconSizes.small
+            height: Kirigami.Units.iconSizes.small
+            source: "dialog-error"
         }
 
         MouseArea {
