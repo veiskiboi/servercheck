@@ -1,0 +1,5 @@
+{
+    "qml.qmlImportPaths": [
+        "/usr/lib64/qt6/qml"
+    ]
+}

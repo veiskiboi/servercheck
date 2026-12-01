@@ -1,0 +1,20 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "veiskiboi123@gmail.com",
+                "Name": "Veiskiboi"
+            }
+        ],
+        "Category": "Utilities",
+        "Description": "Easily monitor servers and services on your network, with real-time connectivity status",
+        "Icon": "network-server",
+        "Id": "io.github.veiskiboi.servercheck",
+        "Name": "Server Check",
+        "Version": "1.0",
+        "Website": "https://github.com/veiskiboi/servercheck",
+        "BugReportUrl": "https://github.com/veiskiboi/servercheck/issues/"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPackageStructure": "Plasma/Applet"
+}
